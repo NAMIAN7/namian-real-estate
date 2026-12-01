@@ -73,6 +73,9 @@ export const PropertyFormModal: React.FC<PropertyFormModalProps> = ({
     depositAmount: initialData?.depositAmount ?? '',
     monthlyRent: initialData?.monthlyRent ?? '',
     convertible: initialData?.convertible ?? 'خیر',
+    // مشخصات خانه و نیمه‌ساز (برای فیلتر جستجو)
+    floorsCount: initialData?.floorsCount,
+    hasYard: initialData?.hasYard ?? '',
   });
 
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -93,6 +96,7 @@ export const PropertyFormModal: React.FC<PropertyFormModalProps> = ({
   const isGarden = category === 'باغ';
   const isShop = category === 'مغازه';
   const isRent = category === 'اجاره';
+  const showFloorsCount = category === 'خانه' || category === 'نیمهساز';
 
   const showPrice = !isRent;
   const showBedrooms = !isLand && !isShop && (!isGarden || formData.hasStructure === 'بله');
@@ -629,6 +633,35 @@ export const PropertyFormModal: React.FC<PropertyFormModalProps> = ({
             <h3 className="text-xs font-bold text-amber-400 uppercase tracking-wider mb-2">
               ۳. امکانات و سند مالکیت
             </h3>
+
+            {showFloorsCount && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                <div>
+                  <label className="block text-xs font-bold text-stone-300 mb-1.5">
+                    تعداد طبقات ساختمان
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={formData.floorsCount ?? ''}
+                    onChange={(e) =>
+                      handleChange('floorsCount', e.target.value === '' ? undefined : Number(e.target.value))
+                    }
+                    placeholder="مثال: ۲"
+                    className="w-full bg-[#121217] text-stone-100 rounded-xl px-3.5 py-2.5 text-sm border border-stone-800 focus:border-amber-500 focus:outline-none"
+                  />
+                </div>
+                <label className="flex items-center gap-2.5 sm:pt-7 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={formData.hasYard === 'بله'}
+                    onChange={(e) => handleChange('hasYard', e.target.checked ? 'بله' : 'خیر')}
+                    className="w-4 h-4 accent-amber-500"
+                  />
+                  <span className="text-xs font-bold text-stone-300">حیاط دارد</span>
+                </label>
+              </div>
+            )}
 
             {(showParking || showStorage || showElevator) && (
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
