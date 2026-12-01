@@ -16,8 +16,8 @@ import {
 } from './services/api';
 import { Header } from './components/Header';
 import { StatusTabs } from './components/StatusTabs';
-import { FilterBar } from './components/FilterBar';
-import { PriceFilter, PriceSort } from './components/PriceFilter';
+import { SearchFilters, CountFilter } from './components/SearchFilters';
+import type { PriceSort } from './components/PriceFilter';
 import { PropertyCard } from './components/PropertyCard';
 import { PropertyDetailModal } from './components/PropertyDetailModal';
 import { PropertyFormModal } from './components/PropertyFormModal';
@@ -39,6 +39,19 @@ import {
   UserSearch,
   FileSpreadsheet
 } from 'lucide-react';
+
+// فیلتر تعداد (خواب / طبقه): «۴+» یعنی ۴ و بیشتر
+const matchCount = (value: number | undefined, f: CountFilter) => {
+  if (f === 'all') return true;
+  if (!value) return false;
+  return f === '4+' ? value >= 4 : value === Number(f);
+};
+
+// پارکینگ: فیلد پر باشد و «ندارد» یا «بدون» نداشته باشد
+const hasParking = (text: string | undefined) => {
+  const t = (text || '').trim();
+  return t !== '' && !t.includes('ندارد') && !t.includes('بدون');
+};
 
 export default function App() {
   const [properties, setProperties] = useState<PropertyFile[]>([]);
@@ -62,10 +75,39 @@ export default function App() {
   const [priceMax, setPriceMax] = useState('');
   const [sortOrder, setSortOrder] = useState<PriceSort>('new');
 
+  // فیلترهای خانه / نیمه‌ساز: خواب، طبقه، پارکینگ، حیاط
+  const [bedroomsFilter, setBedroomsFilter] = useState<CountFilter>('all');
+  const [floorsFilter, setFloorsFilter] = useState<CountFilter>('all');
+  const [parkingOnly, setParkingOnly] = useState(false);
+  const [yardOnly, setYardOnly] = useState(false);
+
+  const resetHouseFilters = () => {
+    setBedroomsFilter('all');
+    setFloorsFilter('all');
+    setParkingOnly(false);
+    setYardOnly(false);
+  };
+
+  // پاک کردن همه فیلترهای پنل (قیمت، مرتب‌سازی، خواب، طبقه، پارکینگ، حیاط)
   const resetPriceFilters = () => {
     setPriceMin('');
     setPriceMax('');
     setSortOrder('new');
+    resetHouseFilters();
+  };
+
+  const isHouseCategory = filter.category === 'خانه' || filter.category === 'نیمهساز';
+
+  // تغییر فیلتر؛ با رفتن به دسته‌ای غیر از خانه/نیمه‌ساز، فیلترهای خانه ریست می‌شوند
+  const handleUpdateFilter = (changes: Partial<PropertyFilter>) => {
+    if (
+      changes.category !== undefined &&
+      changes.category !== 'خانه' &&
+      changes.category !== 'نیمهساز'
+    ) {
+      resetHouseFilters();
+    }
+    setFilter(prev => ({ ...prev, ...changes }));
   };
 
   // Modal States
@@ -185,7 +227,7 @@ export default function App() {
     }
   };
 
-  // Filtered Properties (status + category + text search + price range + price sort)
+  // Filtered Properties (status + category + text search + house filters + price range + price sort)
   const { items: filteredProperties, hiddenNoPrice } = useMemo(() => {
     const base = properties.filter(p => {
       // 1. Status Filter
@@ -201,6 +243,13 @@ export default function App() {
         if (!smartSearchMatch(p, filter.search)) {
           return false;
         }
+      }
+      // 4. House filters (فقط برای خانه و نیمه‌ساز): خواب، طبقه، پارکینگ، حیاط
+      if (isHouseCategory) {
+        if (!matchCount(p.bedrooms, bedroomsFilter)) return false;
+        if (!matchCount(p.floorsCount, floorsFilter)) return false;
+        if (parkingOnly && !hasParking(p.parking)) return false;
+        if (yardOnly && p.hasYard !== 'بله') return false;
       }
       return true;
     });
@@ -240,7 +289,18 @@ export default function App() {
     }
 
     return { items: rows.map(r => r.p), hiddenNoPrice: hidden };
-  }, [properties, filter, priceMin, priceMax, sortOrder]);
+  }, [
+    properties,
+    filter,
+    priceMin,
+    priceMax,
+    sortOrder,
+    isHouseCategory,
+    bedroomsFilter,
+    floorsFilter,
+    parkingOnly,
+    yardOnly,
+  ]);
 
   // Handlers
   const handleOpenNewForm = () => {
@@ -424,16 +484,29 @@ export default function App() {
           </>
         ) : (
         <>
-        {/* Filter Bar (Search by code, title, region + Category filter) + Bulk Import */}
-        <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
+        {/* Search + category + filters panel (price, bedrooms, floors, parking, yard) + Bulk Import */}
+        <div className="flex flex-col sm:flex-row items-stretch sm:items-start gap-3">
           <div className="flex-1">
-            <FilterBar
+            <SearchFilters
               filter={filter}
-              onUpdateFilter={(changes) => setFilter(prev => ({ ...prev, ...changes }))}
-              onClearFilters={() => {
-                setFilter({ search: '', status: activeStatusTab, category: 'all' });
-                resetPriceFilters();
-              }}
+              onUpdateFilter={handleUpdateFilter}
+              priceMin={priceMin}
+              priceMax={priceMax}
+              sort={sortOrder}
+              onChangeMin={setPriceMin}
+              onChangeMax={setPriceMax}
+              onChangeSort={setSortOrder}
+              bedrooms={bedroomsFilter}
+              floors={floorsFilter}
+              parking={parkingOnly}
+              yard={yardOnly}
+              onChangeBedrooms={setBedroomsFilter}
+              onChangeFloors={setFloorsFilter}
+              onChangeParking={setParkingOnly}
+              onChangeYard={setYardOnly}
+              resultCount={filteredProperties.length}
+              hiddenNoPrice={hiddenNoPrice}
+              onClearExtra={resetPriceFilters}
             />
           </div>
           <button
@@ -445,23 +518,6 @@ export default function App() {
             <span>ورود گروهی از اکسل</span>
           </button>
         </div>
-
-        {/* Price range filter + sort by price */}
-        <PriceFilter
-          minValue={priceMin}
-          maxValue={priceMax}
-          sort={sortOrder}
-          resultCount={filteredProperties.length}
-          hiddenNoPrice={hiddenNoPrice}
-          onChangeMin={setPriceMin}
-          onChangeMax={setPriceMax}
-          onChangeSort={setSortOrder}
-          onQuick={(min, max) => {
-            setPriceMin(min);
-            setPriceMax(max);
-          }}
-          onClear={resetPriceFilters}
-        />
 
         {/* Loading Spinner */}
         {isLoading ? (
