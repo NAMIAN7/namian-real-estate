@@ -4,6 +4,7 @@ import { smartSearchMatch } from './utils/search';
 import { parsePriceToBillions, parseFilterNumber } from './utils/price';
 import {
   fetchProperties,
+  fetchPropertyById,
   createPropertyFile,
   updatePropertyFile,
   deletePropertyFile,
@@ -13,6 +14,9 @@ import {
   createApplicant,
   updateApplicant,
   deleteApplicant,
+  loginAdmin,
+  logoutAdmin,
+  hasAdminPassword,
 } from './services/api';
 import { Header } from './components/Header';
 import { StatusTabs } from './components/StatusTabs';
@@ -37,7 +41,9 @@ import {
   Sparkles,
   Search,
   UserSearch,
-  FileSpreadsheet
+  FileSpreadsheet,
+  Lock,
+  LogOut
 } from 'lucide-react';
 
 // فیلتر تعداد (خواب / طبقه): «۴+» یعنی ۴ و بیشتر
@@ -59,6 +65,9 @@ export default function App() {
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+
+  // آیا مشاور با رمز وارد شده است؟ (فقط در این حالت یادداشت خصوصی و خواهان‌ها دیده می‌شود)
+  const [isAdmin, setIsAdmin] = useState<boolean>(hasAdminPassword());
 
   // Active Main Status Tab
   const [activeStatusTab, setActiveStatusTab] = useState<PropertyStatus | 'all'>('active');
@@ -148,6 +157,11 @@ export default function App() {
       setErrorMessage(null);
       const data = await fetchProperties();
       setProperties(data);
+      const admin = hasAdminPassword();
+      setIsAdmin(admin);
+      if (admin) {
+        loadApplicants();
+      }
     } catch (err: any) {
       setErrorMessage(err.message || 'خطا در ارتباط با سرور دفتر املاک');
     } finally {
@@ -158,8 +172,30 @@ export default function App() {
 
   useEffect(() => {
     loadProperties();
-    loadApplicants();
   }, []);
+
+  // ── ورود و خروج مشاوران ──
+  const handleLogin = async (): Promise<boolean> => {
+    const result = await loginAdmin();
+    if (!result.ok) {
+      if (result.message) alert(result.message);
+      return false;
+    }
+    setIsAdmin(true);
+    await loadProperties();
+    showToast('وارد شدید. اطلاعات مالک و خواهان‌ها نمایش داده می‌شود.');
+    return true;
+  };
+
+  const handleLogout = async () => {
+    logoutAdmin();
+    setIsAdmin(false);
+    setApplicants([]);
+    setIsApplicantsView(false);
+    setSelectedPropertyDetail(null);
+    await loadProperties();
+    showToast('از حساب خارج شدید.');
+  };
 
   // ── منطق بارگذاری و عملیات خواهان‌ها ──
   const loadApplicants = async () => {
@@ -169,6 +205,7 @@ export default function App() {
     } catch (err: any) {
       // خطای بارگذاری خواهان‌ها مانع کار بخش فایل‌های ملک نمی‌شود
       console.error(err);
+      setIsAdmin(hasAdminPassword());
     }
   };
 
@@ -308,8 +345,19 @@ export default function App() {
     setFormModalOpen(true);
   };
 
-  const handleOpenEditForm = (property: PropertyFile) => {
-    setEditingProperty(property);
+  // ویرایش فقط بعد از ورود با رمز؛ اطلاعات کامل (با یادداشت خصوصی) تازه از سرور گرفته می‌شود
+  const handleOpenEditForm = async (property: PropertyFile) => {
+    if (!hasAdminPassword()) {
+      const ok = await handleLogin();
+      if (!ok) return;
+    }
+    let fresh = property;
+    try {
+      fresh = await fetchPropertyById(property.id);
+    } catch {
+      // اگر دریافت نشد، همان اطلاعات فعلی
+    }
+    setEditingProperty(fresh);
     setFormModalOpen(true);
   };
 
@@ -351,8 +399,13 @@ export default function App() {
     }
   };
 
+  // تغییر وضعیت هم فقط بعد از ورود با رمز
   const handleChangeStatus = async (id: string, newStatus: PropertyStatus) => {
     try {
+      if (!hasAdminPassword()) {
+        const ok = await handleLogin();
+        if (!ok) return;
+      }
       await updatePropertyStatus(id, newStatus);
       const statusNames: Record<PropertyStatus, string> = {
         active: 'فایل فعال',
@@ -411,6 +464,40 @@ export default function App() {
           </div>
         )}
 
+        {/* وضعیت ورود مشاوران */}
+        <div className="flex items-center justify-between gap-3 px-4 py-2.5 rounded-xl bg-[#18181f] border border-stone-800 text-xs">
+          {isAdmin ? (
+            <>
+              <span className="flex items-center gap-2 text-emerald-300">
+                <Lock className="w-3.5 h-3.5" />
+                وارد شده‌اید؛ اطلاعات مالک و خواهان‌ها نمایش داده می‌شود
+              </span>
+              <button
+                type="button"
+                onClick={handleLogout}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-stone-800 hover:bg-stone-700 text-stone-300 font-bold whitespace-nowrap"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+                خروج
+              </button>
+            </>
+          ) : (
+            <>
+              <span className="flex items-center gap-2 text-stone-400">
+                <Lock className="w-3.5 h-3.5" />
+                برای دیدن اطلاعات مالک و خواهان‌ها وارد شوید
+              </span>
+              <button
+                type="button"
+                onClick={handleLogin}
+                className="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-[#0f0f13] font-bold whitespace-nowrap"
+              >
+                ورود مشاوران
+              </button>
+            </>
+          )}
+        </div>
+
         {/* Status Tabs ("داشبورد اصلی شامل: 1. فایلهای فعال 2. فایلهای رزرو شده 3. فایلهای فروخته شده / غیر فعال + خواهان‌ها") */}
         <StatusTabs
           properties={properties}
@@ -425,6 +512,27 @@ export default function App() {
         />
 
         {isApplicantsView ? (
+          !isAdmin ? (
+            <div className="py-16 bg-[#141418] border border-stone-800/80 rounded-3xl text-center px-4">
+              <div className="w-16 h-16 rounded-2xl bg-amber-500/10 border border-amber-500/20 flex items-center justify-center mx-auto mb-4 text-amber-400">
+                <Lock className="w-8 h-8" />
+              </div>
+              <h3 className="text-lg font-bold text-stone-200 mb-2">
+                این بخش فقط برای مشاوران است
+              </h3>
+              <p className="text-sm text-stone-400 max-w-md mx-auto mb-6">
+                برای دیدن اطلاعات خواهان‌ها با رمز مشاوران وارد شوید.
+              </p>
+              <button
+                type="button"
+                onClick={handleLogin}
+                className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-gradient-to-r from-amber-500 to-amber-600 text-[#0f0f13] text-xs font-bold transition-all shadow-md"
+              >
+                <Lock className="w-4 h-4" />
+                <span>ورود مشاوران</span>
+              </button>
+            </div>
+          ) : (
           <>
             {/* نوار جستجو و افزودن خواهان جدید */}
             <div className="flex items-center gap-3">
@@ -482,6 +590,7 @@ export default function App() {
               </div>
             )}
           </>
+          )
         ) : (
         <>
         {/* Search + category + filters panel (price, bedrooms, floors, parking, yard) + Bulk Import */}

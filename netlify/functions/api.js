@@ -1,27 +1,111 @@
 import { getStore } from '@netlify/blobs';
+import { createHash, timingSafeEqual } from 'node:crypto';
 
-const CORS_HEADERS = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, PATCH, OPTIONS',
-  'Access-Control-Allow-Headers': 'Origin, X-Requested-With, Content-Type, Accept, Authorization, X-Admin-Password',
+// فقط از همین دامنه صدا زده می‌شود؛ بنابراین CORS باز (*) حذف شده است
+const BASE_HEADERS = {
+  'Content-Type': 'application/json',
+  'Cache-Control': 'no-store',
+  'X-Content-Type-Options': 'nosniff',
 };
 
 function json(data, status = 200) {
-  return new Response(JSON.stringify(data), {
-    status,
-    headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' },
-  });
+  return new Response(JSON.stringify(data), { status, headers: BASE_HEADERS });
 }
 
-// ── بررسی رمز عبور برای عملیات ویرایشی (افزودن/ویرایش/حذف) ──
-function isAuthorized(req) {
+class HttpError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+
+async function readJson(req) {
+  const text = await req.text();
+  if (text.length > 2000000) throw new HttpError(413, 'حجم درخواست زیاد است');
+  try {
+    return JSON.parse(text || '{}');
+  } catch {
+    throw new HttpError(400, 'درخواست نامعتبر است');
+  }
+}
+
+// ── رمز عبور: مقایسه امن + محدودیت حدس زدن ──
+const MAX_FAILS = 5;
+const LOCK_MS = 15 * 60 * 1000;
+
+function safeEqual(a, b) {
+  const ha = createHash('sha256').update(a).digest();
+  const hb = createHash('sha256').update(b).digest();
+  return timingSafeEqual(ha, hb);
+}
+
+function securityStore() {
+  return getStore('namian-security');
+}
+
+function clientKey(req, context) {
+  const ip =
+    (context && context.ip) ||
+    req.headers.get('x-nf-client-connection-ip') ||
+    (req.headers.get('x-forwarded-for') || '').split(',')[0].trim() ||
+    'unknown';
+  return 'fail-' + createHash('sha256').update(ip).digest('hex').slice(0, 32);
+}
+
+// نتیجه: 'ok' (رمز درست) | 'none' (رمز نفرستاده) | 'wrong' (رمز غلط) | 'locked' (قفل موقت)
+async function checkAuth(req, context) {
   const provided = req.headers.get('x-admin-password') || '';
   const expected = process.env.ADMIN_PASSWORD || '';
-  if (!expected) {
-    // اگر رمز روی سرور تنظیم نشده باشد، برای جلوگیری از دسترسی باز، درخواست رد می‌شود
-    return false;
+  if (!expected || !provided) return 'none';
+
+  const key = clientKey(req, context);
+  const s = securityStore();
+  let rec = null;
+  try {
+    rec = await s.get(key, { type: 'json' });
+  } catch {
+    rec = null;
   }
-  return provided === expected;
+  const now = Date.now();
+  if (rec && rec.lockedUntil && rec.lockedUntil > now) return 'locked';
+
+  if (safeEqual(provided, expected)) {
+    if (rec) {
+      try {
+        await s.delete(key);
+      } catch {
+        // مهم نیست
+      }
+    }
+    return 'ok';
+  }
+
+  const fresh = rec && rec.firstAt && now - rec.firstAt < LOCK_MS;
+  const count = fresh ? (rec.count || 0) + 1 : 1;
+  const next = {
+    count,
+    firstAt: fresh ? rec.firstAt : now,
+    lockedUntil: count >= MAX_FAILS ? now + LOCK_MS : 0,
+  };
+  try {
+    await s.setJSON(key, next);
+  } catch {
+    // مهم نیست
+  }
+  return count >= MAX_FAILS ? 'locked' : 'wrong';
+}
+
+function deny(auth) {
+  if (auth === 'locked') {
+    return json({ error: 'تلاش‌های ناموفق زیاد بود. ۱۵ دقیقه بعد دوباره امتحان کنید.' }, 429);
+  }
+  return json({ error: 'رمز عبور اشتباه است یا وارد نشده.' }, 401);
+}
+
+// یادداشت خصوصی (نام و شماره مالک و...) فقط برای کسی که رمز را زده فرستاده می‌شود
+function publicView(p) {
+  const { privateNote, ...rest } = p;
+  return rest;
 }
 
 const SAMPLE_PROPERTY = {
@@ -90,9 +174,11 @@ async function writeApplicants(data) {
   await applicantsStore().setJSON('db', data);
 }
 
+const VALID_STATUSES = ['active', 'reserved', 'sold_inactive'];
+
 export default async (req, context) => {
   if (req.method === 'OPTIONS') {
-    return new Response(null, { status: 200, headers: CORS_HEADERS });
+    return new Response(null, { status: 204 });
   }
 
   const url = new URL(req.url);
@@ -105,23 +191,30 @@ export default async (req, context) => {
   const segments = routePath.split('/').filter(Boolean);
   const method = req.method;
 
-  // ── محافظت رمز عبور: هر درخواستی که چیزی را تغییر می‌دهد باید رمز صحیح داشته باشد ──
-  const isWriteMethod = ['POST', 'PUT', 'DELETE', 'PATCH'].includes(method);
-  const isHealthCheck = segments[0] === 'health';
-  if (isWriteMethod && !isHealthCheck) {
-    if (!isAuthorized(req)) {
-      return json({ error: 'رمز عبور اشتباه است یا وارد نشده.' }, 401);
-    }
-  }
-
   try {
     // GET /api/health
     if (segments[0] === 'health') {
       return json({ status: 'ok', app: 'املاک نامیان - سیستم مدیریت فایل املاک' });
     }
 
-    // ── مسیرهای خواهان‌ها (متقاضیان ملک) ──
+    const auth = await checkAuth(req, context);
+    const isAdmin = auth === 'ok';
+
+    // هر درخواستی که چیزی را تغییر می‌دهد باید رمز صحیح داشته باشد
+    const isWriteMethod = ['POST', 'PUT', 'DELETE', 'PATCH'].includes(method);
+    if (isWriteMethod && !isAdmin) {
+      return deny(auth);
+    }
+
+    // GET /api/auth/check  (برای ورود مشاوران)
+    if (segments[0] === 'auth' && segments[1] === 'check' && method === 'GET') {
+      return isAdmin ? json({ ok: true }) : deny(auth);
+    }
+
+    // ── مسیرهای خواهان‌ها (متقاضیان ملک): فقط با رمز ──
     if (segments[0] === 'applicants') {
+      if (!isAdmin) return deny(auth);
+
       // /api/applicants/:id
       if (segments.length === 2) {
         const id = segments[1];
@@ -135,7 +228,7 @@ export default async (req, context) => {
 
         if (method === 'PUT') {
           if (index === -1) return json({ error: 'خواهان مورد نظر یافت نشد' }, 404);
-          const body = await req.json();
+          const body = await readJson(req);
           applicants[index] = {
             ...applicants[index],
             ...body,
@@ -162,13 +255,13 @@ export default async (req, context) => {
           return json(applicants);
         }
         if (method === 'POST') {
-          const body = await req.json();
+          const body = await readJson(req);
           const applicants = await readApplicants();
           const newApplicant = {
-            id: `kh-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
             createdAt: new Date().toISOString(),
             updatedAt: new Date().toISOString(),
             ...body,
+            id: `kh-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
           };
           applicants.unshift(newApplicant);
           await writeApplicants(applicants);
@@ -197,9 +290,9 @@ export default async (req, context) => {
     // /api/properties/:id/status (PATCH)
     if (segments.length === 3 && segments[2] === 'status' && method === 'PATCH') {
       const id = segments[1];
-      const body = await req.json();
+      const body = await readJson(req);
       const { status } = body;
-      if (!['active', 'reserved', 'sold_inactive'].includes(status)) {
+      if (!VALID_STATUSES.includes(status)) {
         return json({ error: 'وضعیت نامعتبر است' }, 400);
       }
       const properties = await readDatabase();
@@ -219,12 +312,12 @@ export default async (req, context) => {
 
       if (method === 'GET') {
         if (index === -1) return json({ error: 'فایل مورد نظر یافت نشد' }, 404);
-        return json(properties[index]);
+        return json(isAdmin ? properties[index] : publicView(properties[index]));
       }
 
       if (method === 'PUT') {
         if (index === -1) return json({ error: 'فایل مورد نظر یافت نشد' }, 404);
-        const body = await req.json();
+        const body = await readJson(req);
         properties[index] = {
           ...properties[index],
           ...body,
@@ -252,19 +345,19 @@ export default async (req, context) => {
     if (segments.length === 1) {
       if (method === 'GET') {
         const properties = await readDatabase();
-        return json(properties);
+        return json(isAdmin ? properties : properties.map(publicView));
       }
       if (method === 'POST') {
-        const body = await req.json();
+        const body = await readJson(req);
         const properties = await readDatabase();
         const newProperty = {
-          id: `nmn-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
           createdAt: new Date().toISOString(),
           updatedAt: new Date().toISOString(),
-          status: 'active',
           photos: [],
           videos: [],
           ...body,
+          id: `nmn-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+          status: VALID_STATUSES.includes(body.status) ? body.status : 'active',
         };
         properties.unshift(newProperty);
         await writeDatabase(properties);
@@ -274,7 +367,10 @@ export default async (req, context) => {
 
     return json({ error: 'Not found' }, 404);
   } catch (err) {
+    if (err instanceof HttpError) {
+      return json({ error: err.message }, err.status);
+    }
     console.error('API error:', err);
-    return json({ error: err.message || 'خطای داخلی سرور' }, 500);
+    return json({ error: 'خطای داخلی سرور' }, 500);
   }
 };
